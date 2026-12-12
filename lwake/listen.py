@@ -36,10 +36,14 @@ def load_support_set(support_folder, method="embedding"):
     
     return support
 
-def listen(support_folder, threshold, method="embedding", buffer_size=2.0, slide_size=0.25, callback=None, stream=None):
+def listen(support_folder, threshold, method="embedding", buffer_size=2.0, slide_size=0.25, 
+           confirm_windows=1, use_vad=False, callback=None, stream=None):
     """Real-time wake word detection"""
     from .features import extract_mfcc_features, extract_embedding_features, dtw_cosine_normalized_distance
 
+    if confirm_windows < 1:
+        raise ValueError("confirm_windows must be at least 1")
+    
     if callback is None:
         def callback(detection, _):
             print(json.dumps(detection), file=sys.stdout, flush=True)
@@ -58,14 +62,27 @@ def listen(support_folder, threshold, method="embedding", buffer_size=2.0, slide
     else:
         cm = nullcontext(stream)
 
+    # Lazy VAD import
+    vad_model = None
+    if use_vad:
+        try:
+            from .vad import load_vad_model, has_speech
+            vad_model = load_vad_model()
+        except Exception as e:
+            _logger.error(f"Failed to load VAD model: {e}")
+            raise
+
     with cm as stream:
         sample_rate = int(stream.samplerate)
         buffer_size_samples = int(buffer_size * sample_rate)
         slide_size_samples = int(slide_size * sample_rate)
         audio_buffer = np.zeros(buffer_size_samples, dtype=np.float32)
+        buffered_samples = 0
+        consecutive_matches = 0
         
         _logger.info(f"Starting audio stream (buffer: {buffer_size}s, slide: {slide_size}s)")
         _logger.info(f"Using {method} features with threshold {threshold}")
+        _logger.info(f"Confirm windows: {confirm_windows}, VAD: {use_vad}")
         _logger.info("Listening for wake words...")
     
         while True:
@@ -74,8 +91,28 @@ def listen(support_folder, threshold, method="embedding", buffer_size=2.0, slide
                 _logger.warning("Audio buffer overflowed")
             
             chunk = data[:, 0]
-            audio_buffer = np.roll(audio_buffer, -len(chunk))
-            audio_buffer[-len(chunk):] = chunk
+            chunk_len = len(chunk)
+            if chunk_len == 0:
+                continue
+            
+            # In-place shift: move older samples left, write new at end
+            if chunk_len >= buffer_size_samples:
+                audio_buffer[:] = chunk[-buffer_size_samples:]
+                buffered_samples = buffer_size_samples
+            else:
+                audio_buffer[:-chunk_len] = audio_buffer[chunk_len:]
+                audio_buffer[-chunk_len:] = chunk
+                buffered_samples = min(buffered_samples + chunk_len, buffer_size_samples)
+            
+            # Only score when buffer is full
+            if buffered_samples < buffer_size_samples:
+                continue
+            
+            # VAD gate: skip if no speech detected
+            if use_vad:
+                if not has_speech(audio_buffer, sample_rate, vad_model):
+                    consecutive_matches = 0
+                    continue
             
             try:
                 if method == "mfcc":
@@ -84,31 +121,47 @@ def listen(support_folder, threshold, method="embedding", buffer_size=2.0, slide
                     features = extract_embedding_features(y=audio_buffer, sample_rate=sample_rate)
                 
                 if features is None:
+                    consecutive_matches = 0
                     continue
                 
             except Exception as e:
                 _logger.error(f"Feature extraction failed: {e}")
+                consecutive_matches = 0
                 continue
             
             timestamp = int(time.time() * 1000)
+            window_matched = False
+            matched_filename = None
+            matched_distance = None
+            
             for filename, ref_features in support_set:
                 try:
                     distance = dtw_cosine_normalized_distance(features, ref_features)
                     _logger.debug(f"Chunk {timestamp} has similarity {distance:.4f} with '{filename}'")
                     
                     if distance < threshold:
-                        detection = {
-                            "timestamp": timestamp,
-                            "wakeword": filename,
-                            "distance": distance
-                        }
-                        _logger.info(f"Wake word '{filename}' detected with distance {distance:.4f}")
-                        callback(detection, stream)
-                        
-                        # since the blocking callback might not return immediately,
-                        # clear the buffer and break from comparison to avoid duplicate triggers
-                        audio_buffer = np.zeros(buffer_size_samples, dtype=np.float32)
+                        window_matched = True
+                        matched_filename = filename
+                        matched_distance = distance
                         break
                     
                 except Exception as e:
                     _logger.error(f"DTW comparison failed for {filename}: {e}")
+            
+            if window_matched:
+                consecutive_matches += 1
+                if consecutive_matches >= confirm_windows:
+                    detection = {
+                        "timestamp": timestamp,
+                        "wakeword": matched_filename,
+                        "distance": matched_distance
+                    }
+                    _logger.info(f"Wake word '{matched_filename}' detected with distance {matched_distance:.4f} (confirmed over {confirm_windows} windows)")
+                    callback(detection, stream)
+                    
+                    # Clear buffer and reset state
+                    audio_buffer.fill(0)
+                    buffered_samples = 0
+                    consecutive_matches = 0
+            else:
+                consecutive_matches = 0
