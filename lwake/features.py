@@ -63,7 +63,9 @@ def extract_embedding_features(
 
 def dtw_cosine_normalized_distance(features1, features2):
     """Compute normalized DTW distance with cosine metric"""
-    cost_matrix, _ = librosa.sequence.dtw(X=features1, Y=features2, metric='cosine')
+    result = librosa.sequence.dtw(X=features1, Y=features2, metric='cosine', backtrack=False)
+    # librosa 0.10+ returns cost matrix directly when backtrack=False
+    cost_matrix = result[0] if isinstance(result, tuple) else result
     total_cost = cost_matrix[-1, -1]
     
     # Normalize by sum of sequence lengths (time dimension)
