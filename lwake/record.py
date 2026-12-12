@@ -2,16 +2,30 @@ import sounddevice as sd
 import soundfile as sf
 import numpy as np
 import logging
-from silero_vad import load_silero_vad, get_speech_timestamps
 from contextlib import nullcontext
 
 MIN_SAMPLES = 12400
 _logger = logging.getLogger("local-wake")
 
+# Silero VAD model cache
+_vad_model = None
+
+def _load_vad_model():
+    """Load and cache Silero VAD model."""
+    global _vad_model
+    if _vad_model is not None:
+        return _vad_model
+    
+    _logger.info("Loading Silero VAD model...")
+    from silero_vad import load_silero_vad
+    _vad_model = load_silero_vad()
+    return _vad_model
+
 def trim_silence_with_vad(audio, sample_rate):
     _logger.info("Loading Silero VAD model...")
-    model = load_silero_vad()
+    model = _load_vad_model()
 
+    from silero_vad import get_speech_timestamps
     speech_timestamps = get_speech_timestamps(
         audio[:, 0], model,
         sampling_rate=sample_rate,
