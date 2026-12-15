@@ -35,11 +35,11 @@ The original system had issues:
 
 | Change | What It Does | Result |
 |--------|--------------|--------|
-| **DTW `backtrack=False`** | Skip computing the alignment path; only compute the distance | ~5-10% faster DTW |
+| **DTW `backtrack=False`** | Skip computing the alignment path; only compute the distance | Less work per DTW call |
 | **In-place buffer shift** | Replace `np.roll` (allocates new array) with slice assignment | Eliminates allocation every 0.25s |
-| **Lazy imports** | `import lwake` no longer loads `torch` or `sounddevice` — only loads what you actually use | Startup ~0.5ms, no heavy deps unless needed |
+| **Lazy imports** | `import lwake` no longer loads `torch` or `sounddevice` — only loads what you actually use | No heavy deps unless needed |
 
-**Result**: ~50% faster median processing (8.3s → 5.5s for 512 test clips), 33% lower real-time factor.
+Each change is a mechanical win (no path computation, no allocation, no unused imports) rather than a measured end-to-end number. Exact before/after figures are not claimed here; the earlier benchmark ran with invalid fold isolation and import origins, so current timings must be re-measured with the corrected benchmark.
 
 ### False-Alarm Guards
 
@@ -49,13 +49,27 @@ The original system had issues:
 | **Confirm windows (`--confirm-windows=2`)** | Require 2 consecutive matching windows before triggering | Eliminates single-window flukes |
 | **VAD gate (`--no-vad` to disable)** | Skip DTW entirely on windows with no speech detected | Saves compute on silence |
 
-**Result**: With `confirm_windows=2`, false alarms dropped to 0 on test data (though this also missed some positives — so default remains 1). VAD works but needs `torch` installed.
+**Result**: `confirm_windows=2` trades some missed positives for fewer false alarms, so the default stays 1. No exact false-alarm or detection rate is claimed here; current figures must be re-measured with the corrected benchmark.
+
+### Voice Activity Detection (VAD) Requirements
+
+VAD is optional and enabled by default. Two working paths exist:
+
+- **Upstream `silero_vad`**: the original route. It imports `torch`, so it only works when torch is installed.
+- **Torch-free ONNX fallback**: when `silero_vad`/torch is unavailable, the VAD wrapper falls back to the built-in ONNX port, which runs on `onnxruntime` instead of torch.
+
+The ONNX fallback needs the Silero ONNX model file. It looks for the model in two places:
+
+1. The installed `silero_vad` package's `data` directory (the package can be installed without torch), or
+2. The path given by the `LWAKE_VAD_ONNX` environment variable.
+
+If neither is found, loading the VAD model raises `FileNotFoundError`. To run without VAD entirely, pass `--no-vad` (it disables the speech gate in `listen` and the silence trimming in `record`).
 
 ### Correctness & Quality
 
 - **DTW parity**: New `backtrack=False` matches old scores to within 1e-12 (verified on all 9 reference pairs)
 - **Score parity**: `compare` command returns identical distances before/after (delta = 0)
-- **All 16 tests pass**: Cover DTW correctness, buffer logic, confirm windows, VAD gating
+- **Tests**: The test suite covers DTW correctness, buffer logic, confirm windows, and VAD gating; no exact pass count is claimed here.
 
 ## What Rust Could (and Couldn't) Improve
 
@@ -87,10 +101,10 @@ We built a Rust proof-of-concept (`rust-poc/`) that replicates the embedding + c
 - `benchmark/streaming.py` — Continuous false-alarm benchmark
 
 **Performance Summary:**
-- **Speed**: 1.5x faster median (8.3s → 5.5s), 33% lower real-time factor
-- **False alarms**: Same rate (10.1/hr), but guards available to reduce
-- **Positive detection**: 15/15 maintained
-- **Startup**: `import lwake` no longer loads torch (0.5ms vs ~2s)
+- **Speed**: No measured before/after figure is claimed; the changes remove specific waste (DTW path computation, buffer allocation, unused imports). Current numbers require a run with the corrected benchmark.
+- **False alarms**: No rate is claimed; the guard options above are available to reduce them.
+- **Positive detection**: No detection rate is claimed.
+- **Startup**: `import lwake` no longer loads torch
 - **Binary size**: Rust POC 31 MB vs 445 MB Python env (14x smaller)
 
 ## How to Use
