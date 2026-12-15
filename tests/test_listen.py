@@ -1,4 +1,7 @@
 """Tests for lwake.listen module using deterministic fake stream and stubs."""
+import subprocess
+import sys
+import tempfile
 import unittest
 import numpy as np
 from unittest.mock import patch, MagicMock
@@ -45,6 +48,196 @@ class FakeStream:
         raise EndOfAudio()
 
 
+class RejectingStream:
+    """Bounded stream that fails immediately if configuration reaches read()."""
+
+    def __init__(self, sample_rate=16000):
+        self.samplerate = sample_rate
+
+    def read(self, num_samples):
+        raise AssertionError("stream.read() reached before configuration validation")
+
+
+class TestListenConfiguration(unittest.TestCase):
+    def assert_rejected_before_streaming(self, *, buffer_size=2.0, slide_size=0.25,
+                                         method="embedding", expected_message):
+        stream = RejectingStream()
+        with patch('lwake.listen.load_support_set') as mock_load:
+            mock_load.return_value = [("ref.wav", np.ones((96, 50)))]
+            with self.assertRaises(ValueError) as cm:
+                listen(
+                    support_folder="dummy",
+                    threshold=0.175,
+                    method=method,
+                    buffer_size=buffer_size,
+                    slide_size=slide_size,
+                    stream=stream,
+                )
+
+        self.assertEqual(str(cm.exception), expected_message)
+        mock_load.assert_not_called()
+
+    def test_zero_slide_raises_before_support_loading_or_read(self):
+        self.assert_rejected_before_streaming(
+            slide_size=0.0,
+            expected_message="slide_size must produce at least 1 sample at 16000 Hz",
+        )
+
+    def test_tiny_positive_slide_raises_before_support_loading_or_read(self):
+        self.assert_rejected_before_streaming(
+            slide_size=0.5 / 16000,
+            expected_message="slide_size must produce at least 1 sample at 16000 Hz",
+        )
+
+    def test_zero_or_negative_buffer_raises_before_support_loading_or_read(self):
+        for buffer_size in (0.0, -1.0):
+            with self.subTest(buffer_size=buffer_size):
+                self.assert_rejected_before_streaming(
+                    buffer_size=buffer_size,
+                    expected_message="buffer_size must produce at least 1 sample at 16000 Hz",
+                )
+
+    def test_embedding_buffer_below_model_minimum_raises_clear_error(self):
+        for method in ("embedding", "other-embedding-method"):
+            with self.subTest(method=method):
+                self.assert_rejected_before_streaming(
+                    method=method,
+                    buffer_size=12399 / 16000,
+                    expected_message=(
+                        "buffer_size must produce at least 12400 samples for embedding "
+                        "features at 16000 Hz (got 12399)"
+                    ),
+                )
+
+    def test_internal_stream_uses_16000_hz_for_early_validation(self):
+        with patch('lwake.listen.sd.InputStream') as mock_stream, \
+                patch('lwake.listen.load_support_set') as mock_load:
+            with self.assertRaises(ValueError) as cm:
+                listen(
+                    support_folder="dummy",
+                    threshold=0.175,
+                    slide_size=0.5 / 16000,
+                    stream=None,
+                )
+
+        self.assertEqual(
+            str(cm.exception),
+            "slide_size must produce at least 1 sample at 16000 Hz",
+        )
+        mock_stream.assert_not_called()
+        mock_load.assert_not_called()
+
+
+class TestEmptySupportSet(unittest.TestCase):
+    def test_empty_folder_raises_before_stream_or_vad_work(self):
+        with tempfile.TemporaryDirectory() as support_folder:
+            with patch('lwake.listen.nullcontext') as mock_stream_context, \
+                    patch('lwake.vad.load_vad_model') as mock_load_vad, \
+                    patch('lwake.features.extract_embedding_features') as mock_extract:
+                with self.assertRaises(ValueError) as cm:
+                    listen(
+                        support_folder=support_folder,
+                        threshold=0.175,
+                        stream=RejectingStream(),
+                    )
+
+        self.assertEqual(
+            str(cm.exception),
+            f"No valid wake word files found in support folder: {support_folder}",
+        )
+        mock_stream_context.assert_not_called()
+        mock_load_vad.assert_not_called()
+        mock_extract.assert_not_called()
+
+    def test_real_cli_path_exits_nonzero_without_microphone_or_model_work(self):
+        script = """
+import sys
+from unittest.mock import patch
+from lwake.cli import main
+
+sys.argv = ["lwake", "listen", sys.argv[1], "0.175"]
+with patch("sounddevice.InputStream", side_effect=AssertionError("microphone opened")), \
+        patch("lwake.vad.load_vad_model", side_effect=AssertionError("VAD model loaded")), \
+        patch("lwake.features.extract_embedding_features", side_effect=AssertionError("embedding model used")):
+    main()
+"""
+        with tempfile.TemporaryDirectory() as support_folder:
+            result = subprocess.run(
+                [sys.executable, "-c", script, support_folder],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("No valid wake word files found in support folder", result.stderr)
+        self.assertIn(support_folder, result.stderr)
+        self.assertNotIn("microphone opened", result.stderr)
+        self.assertNotIn("VAD model loaded", result.stderr)
+        self.assertNotIn("embedding model used", result.stderr)
+
+
+class TestUseVadDefault(unittest.TestCase):
+    def test_omitted_use_vad_loads_vad_and_skips_feature_extraction_without_speech(self):
+        stream = FakeStream(np.ones(16000, dtype=np.float32), 4000)
+        events = []
+        with patch('lwake.listen.load_support_set') as mock_load, \
+                patch('lwake.vad.load_vad_model') as mock_load_vad, \
+                patch('lwake.vad.has_speech') as mock_has_speech, \
+                patch('lwake.features.extract_embedding_features') as mock_extract, \
+                patch('lwake.features.dtw_cosine_normalized_distance') as mock_dtw:
+            mock_load.return_value = [("ref.wav", np.ones((96, 50)))]
+            mock_load_vad.return_value = MagicMock()
+            mock_has_speech.return_value = False
+            mock_extract.return_value = np.ones((96, 50))
+            mock_dtw.return_value = 1.0
+
+            try:
+                listen(
+                    support_folder="dummy",
+                    threshold=0.175,
+                    buffer_size=1.0,
+                    slide_size=0.25,
+                    callback=lambda detection, stream: events.append(detection),
+                    stream=stream,
+                )
+            except EndOfAudio:
+                pass
+
+        mock_load_vad.assert_called_once_with()
+        mock_has_speech.assert_called_once()
+        mock_extract.assert_not_called()
+        self.assertEqual(events, [])
+
+    def test_explicit_use_vad_false_still_bypasses_vad(self):
+        stream = FakeStream(np.ones(16000, dtype=np.float32), 4000)
+        with patch('lwake.listen.load_support_set') as mock_load, \
+                patch('lwake.vad.load_vad_model') as mock_load_vad, \
+                patch('lwake.vad.has_speech') as mock_has_speech, \
+                patch('lwake.features.extract_embedding_features') as mock_extract, \
+                patch('lwake.features.dtw_cosine_normalized_distance') as mock_dtw:
+            mock_load.return_value = [("ref.wav", np.ones((96, 50)))]
+            mock_extract.return_value = np.ones((96, 50))
+            mock_dtw.return_value = 1.0
+
+            try:
+                listen(
+                    support_folder="dummy",
+                    threshold=0.175,
+                    buffer_size=1.0,
+                    slide_size=0.25,
+                    use_vad=False,
+                    callback=lambda detection, stream: None,
+                    stream=stream,
+                )
+            except EndOfAudio:
+                pass
+
+        mock_load_vad.assert_not_called()
+        mock_has_speech.assert_not_called()
+        mock_extract.assert_called_once()
+
+
 class TestListenGuards(unittest.TestCase):
     """Test the false-alarm guards in listen function."""
 
@@ -69,29 +262,37 @@ class TestListenGuards(unittest.TestCase):
         self.ref_features[0] = ("match.wav", self.ref_features[0][1])
         
         self.events = []
+        self.score_call_count = 0
+        self.event_score_positions = []
 
     def callback(self, detection, stream):
         self.events.append(detection)
+        self.event_score_positions.append(self.score_call_count)
 
     def make_stream(self, audio):
         return FakeStream(audio, self.slide_size_samples, self.sample_rate)
 
     def run_listen(self, stream_audio, confirm_windows=1, use_vad=False, 
-                   mock_distance=None, mock_has_speech=None):
+                   mock_distance=None, mock_has_speech=None, support_set=None):
         """Run listen with mocked DTW and VAD."""
         self.events = []
+        self.score_call_count = 0
+        self.event_score_positions = []
         
         with patch('lwake.listen.load_support_set') as mock_load, \
              patch('lwake.features.extract_embedding_features') as mock_extract, \
              patch('lwake.features.dtw_cosine_normalized_distance') as mock_dtw:
             
-            mock_load.return_value = self.ref_features
+            mock_load.return_value = self.ref_features if support_set is None else support_set
             mock_extract.return_value = np.random.randn(96, 50).astype(np.float64)
-            
-            if mock_distance is not None:
-                mock_dtw.side_effect = mock_distance
-            else:
-                mock_dtw.return_value = 1.0  # Above threshold by default
+
+            def score(features, ref_features):
+                self.score_call_count += 1
+                if mock_distance is not None:
+                    return mock_distance(features, ref_features)
+                return 1.0  # Above threshold by default
+
+            mock_dtw.side_effect = score
             
             if use_vad:
                 with patch('lwake.vad.load_vad_model') as mock_load_vad, \
@@ -222,39 +423,52 @@ class TestListenGuards(unittest.TestCase):
                                  mock_distance=mock_distance)
         self.assertEqual(len(events), 1, "confirm_windows=1 should emit on single match")
 
+    def test_confirm_windows_two_does_not_emit_on_first_match(self):
+        """Test one full matching window is insufficient when confirmation requires two."""
+        audio = np.ones(self.buffer_size_samples, dtype=np.float32)
+
+        events = self.run_listen(
+            audio,
+            confirm_windows=2,
+            mock_distance=lambda features, ref_features: 0.10,
+            support_set=self.ref_features[:1],
+        )
+
+        self.assertEqual(events, [])
+        self.assertEqual(self.score_call_count, 1)
+
     def test_confirm_windows_two_requires_consecutive(self):
-        """Test confirm_windows=2 requires two consecutive matches."""
-        # Need enough audio for 2 full buffers: 1.0s + 0.25s = 1.25s minimum
-        # But each buffer needs to be full, so: 1s + 0.25s slide = 1.25s for second buffer
-        audio = np.ones(int(1.5 * self.sample_rate), dtype=np.float32)
-        
-        # Sequence: match, match, no-match
-        call_count = [0]
-        def mock_distance(features, ref_features):
-            call_count[0] += 1
-            if call_count[0] <= 2:
-                return 0.10  # First two: match
-            return 1.0  # Third: no match
-        
-        events = self.run_listen(audio, confirm_windows=2, use_vad=False,
-                                 mock_distance=mock_distance)
+        """Test confirm_windows=2 emits only on the second consecutive match."""
+        # Full windows occur at 1.0s and 1.25s.
+        audio = np.ones(int(1.25 * self.sample_rate), dtype=np.float32)
+
+        events = self.run_listen(
+            audio,
+            confirm_windows=2,
+            mock_distance=lambda features, ref_features: 0.10,
+            support_set=self.ref_features[:1],
+        )
+
         self.assertEqual(len(events), 1, "Should emit after 2 consecutive matches")
+        self.assertEqual(self.score_call_count, 2)
+        self.assertEqual(self.event_score_positions, [2])
 
     def test_confirm_windows_two_reset_on_mismatch(self):
-        """Test confirm_windows=2 resets on mismatch."""
-        # Need 3 full buffers: 1s + 2*0.25s = 1.5s
+        """Test confirm_windows=2 resets consecutive counter on mismatch."""
+        # Four full windows: match, mismatch, match, match.
         audio = np.ones(int(1.75 * self.sample_rate), dtype=np.float32)
-        
-        # Sequence: match, no-match, match, match
-        call_count = [0]
-        def mock_distance(features, ref_features):
-            call_count[0] += 1
-            seq = [0.10, 1.0, 0.10, 0.10]  # match, no-match, match, match
-            return seq[min(call_count[0] - 1, len(seq) - 1)]
-        
-        events = self.run_listen(audio, confirm_windows=2, use_vad=False,
-                                 mock_distance=mock_distance)
-        self.assertEqual(len(events), 1, "Should emit only after 2 consecutive matches at end")
+        distances = iter([0.10, 1.0, 0.10, 0.10])
+
+        events = self.run_listen(
+            audio,
+            confirm_windows=2,
+            mock_distance=lambda features, ref_features: next(distances),
+            support_set=self.ref_features[:1],
+        )
+
+        self.assertEqual(len(events), 1, "Should emit only after the final two matches")
+        self.assertEqual(self.score_call_count, 4)
+        self.assertEqual(self.event_score_positions, [4])
 
     def test_confirm_windows_zero_raises(self):
         """Test confirm_windows=0 raises ValueError."""
@@ -306,25 +520,22 @@ class TestListenGuards(unittest.TestCase):
 
     def test_vad_gate_resets_consecutive(self):
         """Test VAD gate resets consecutive counter on no-speech window."""
-        # Need 3 full buffers: 1s + 2*0.25s = 1.5s
+        # Four full windows: speech+match, no-speech, speech+match, speech+match.
         audio = np.ones(int(1.75 * self.sample_rate), dtype=np.float32)
-        
-        call_count = [0]
-        def mock_distance(features, ref_features):
-            call_count[0] += 1
-            return 0.10  # All match
-        
-        # VAD: speech, no-speech, speech, speech
-        vad_calls = [0]
-        def mock_has_speech(*args, **kwargs):
-            vad_calls[0] += 1
-            seq = [True, False, True, True]
-            return seq[min(vad_calls[0] - 1, len(seq) - 1)]
-        
-        events = self.run_listen(audio, confirm_windows=2, use_vad=True,
-                                 mock_distance=mock_distance,
-                                 mock_has_speech=mock_has_speech)
+        speech = iter([True, False, True, True])
+
+        events = self.run_listen(
+            audio,
+            confirm_windows=2,
+            use_vad=True,
+            mock_distance=lambda features, ref_features: 0.10,
+            mock_has_speech=lambda *args, **kwargs: next(speech),
+            support_set=self.ref_features[:1],
+        )
+
         self.assertEqual(len(events), 1, "Should emit after 2 consecutive speech+match")
+        self.assertEqual(self.score_call_count, 3)
+        self.assertEqual(self.event_score_positions, [3])
 
 
 if __name__ == "__main__":
