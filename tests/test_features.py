@@ -2,8 +2,45 @@
 import unittest
 import numpy as np
 import librosa
+from unittest.mock import patch
 
-from lwake.features import dtw_cosine_normalized_distance
+from lwake.features import dtw_cosine_normalized_distance, extract_embedding_features
+
+
+class RecordingEmbeddingSession:
+    def __init__(self):
+        self.embedding = np.arange(192, dtype=np.float32).reshape(1, 2, 1, 96)
+        self.model_input = None
+
+    def run(self, output_names, inputs):
+        self.model_input = inputs["samples:0"]
+        return [self.embedding]
+
+
+class TestEmbeddingInputConversion(unittest.TestCase):
+    def test_float32_input_reaches_model_without_a_copy(self):
+        audio = np.linspace(-1.0, 1.0, 8, dtype=np.float32)
+        session = RecordingEmbeddingSession()
+
+        with patch('lwake.features._load_embedding_model', return_value=session):
+            result = extract_embedding_features(y=audio)
+
+        self.assertIs(session.model_input.base, audio)
+        self.assertEqual(session.model_input.dtype, np.float32)
+        np.testing.assert_array_equal(result, session.embedding[0, :, 0, :].T)
+
+    def test_float64_input_is_converted_to_float32(self):
+        audio = np.linspace(-1.0, 1.0, 8, dtype=np.float64)
+        session = RecordingEmbeddingSession()
+
+        with patch('lwake.features._load_embedding_model', return_value=session):
+            result = extract_embedding_features(y=audio)
+
+        self.assertIsNot(session.model_input.base, audio)
+        self.assertFalse(np.shares_memory(session.model_input, audio))
+        self.assertEqual(session.model_input.dtype, np.float32)
+        np.testing.assert_array_equal(session.model_input[0], audio.astype(np.float32))
+        np.testing.assert_array_equal(result, session.embedding[0, :, 0, :].T)
 
 
 class TestDtwCosineNormalizedDistance(unittest.TestCase):
