@@ -7,7 +7,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
+import statistics
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Callable, Generator
@@ -15,7 +18,12 @@ from typing import Callable, Generator
 import numpy as np
 
 # Import augmentation functions from benchmark.py
-sys.path.insert(0, str(Path(__file__).parent.parent))
+script_dir = Path(__file__).resolve().parent
+if sys.path and Path(sys.path[0]).resolve() == script_dir:
+    sys.path.pop(0)
+checkout_root = str(script_dir.parent)
+if checkout_root not in sys.path:
+    sys.path.append(checkout_root)
 from benchmark.benchmark import (
     apply_speed_change,
     add_background_noise,
@@ -77,26 +85,21 @@ def load_negative_stream(
     sample_rate: int = 16000,
 ) -> tuple[np.ndarray, list[str]]:
     """Load negative audio files. Supports both flat and label-subdirectory structures."""
-    # Try label subdirectories first
+    files_by_label = {}
+
+    # Flat structure (spoken-digit style): group by first part of filename
+    all_files = sorted(negative_root.glob("*.wav"))
+    for f in all_files:
+        # Extract label from filename (e.g., "0_george_0.wav" -> "0")
+        label = f.stem.split('_')[0] if '_' in f.stem else "unknown"
+        files_by_label.setdefault(label, []).append(f)
+
+    # Merge label subdirectory structure (Speech Commands style)
     label_dirs = sorted([d for d in negative_root.iterdir() if d.is_dir()])
-    
-    if label_dirs:
-        # Label subdirectory structure (Speech Commands style)
-        files_by_label = {}
-        for label_dir in label_dirs:
-            files = sorted(label_dir.glob("*.wav"))
-            if files:
-                files_by_label[label_dir.name] = files
-    else:
-        # Flat structure (spoken-digit style): group by first part of filename
-        all_files = sorted(negative_root.glob("*.wav"))
-        files_by_label = {}
-        for f in all_files:
-            # Extract label from filename (e.g., "0_george_0.wav" -> "0")
-            label = f.stem.split('_')[0] if '_' in f.stem else "unknown"
-            if label not in files_by_label:
-                files_by_label[label] = []
-            files_by_label[label].append(f)
+    for label_dir in label_dirs:
+        files = sorted(label_dir.glob("*.wav"))
+        if files:
+            files_by_label.setdefault(label_dir.name, []).extend(files)
 
     if not files_by_label:
         raise ValueError(f"No WAV files found under {negative_root}")
@@ -137,7 +140,7 @@ def make_positive_streams(
     target_length: int = 12400,
     silence_seconds: float = 0.5,
     seed: int = 1337,
-) -> list[tuple[np.ndarray, str]]:
+) -> list[tuple[np.ndarray, str, list[Path]]]:
     """Create positive test streams: hold-out each recording as positive with augmentations."""
     wavs = sorted(wav_dir.glob("*.wav"))
     if len(wavs) < 2:
@@ -170,15 +173,14 @@ def make_positive_streams(
             aud = pad_audio(aud, target_length)
             # Surround with silence
             stream_audio = np.concatenate([silence, aud, silence])
-            results.append((stream_audio, f"fold_{i}_{name}_{held_out.name}"))
+            results.append((stream_audio, f"fold_{i}_{name}_{held_out.name}", refs))
 
     return results
 
 
 def run_positive_test(
     listen_func: Callable,
-    positive_streams: list[tuple[np.ndarray, str]],
-    references: list[Path],
+    positive_streams: list[tuple[np.ndarray, str, list[Path]]],
     threshold: float,
     buffer_size: float,
     slide_size: float,
@@ -191,7 +193,7 @@ def run_positive_test(
     duplicate_events = 0
     all_events = []
 
-    for stream_audio, name in positive_streams:
+    for stream_audio, name, fold_references in positive_streams:
         events = []
         chunk_samples = int(slide_size * 16000)
 
@@ -200,19 +202,23 @@ def run_positive_test(
 
         stream = FakeStream(stream_audio, chunk_samples)
 
-        try:
-            listen_func(
-                support_folder=str(references[0]).rsplit('/', 1)[0],
-                threshold=threshold,
-                buffer_size=buffer_size,
-                slide_size=slide_size,
-                confirm_windows=confirm_windows,
-                use_vad=use_vad,
-                callback=callback,
-                stream=stream,
-            )
-        except EndOfAudio:
-            pass
+        with tempfile.TemporaryDirectory() as support_folder:
+            for reference in fold_references:
+                shutil.copy(reference, Path(support_folder) / reference.name)
+
+            try:
+                listen_func(
+                    support_folder=support_folder,
+                    threshold=threshold,
+                    buffer_size=buffer_size,
+                    slide_size=slide_size,
+                    confirm_windows=confirm_windows,
+                    use_vad=use_vad,
+                    callback=callback,
+                    stream=stream,
+                )
+            except EndOfAudio:
+                pass
 
         if events:
             detected += 1
@@ -324,11 +330,18 @@ def time_listen(
     return wall_times
 
 
+def positive_int(value: str) -> int:
+    parsed = int(value)
+    if parsed < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return parsed
+
+
 def main():
     parser = argparse.ArgumentParser(description="Continuous listening benchmark")
     parser.add_argument("--negative-root", type=Path, required=True, help="Root directory of negative WAV files (label subdirs)")
-    parser.add_argument("--negative-limit", type=int, default=128, help="Number of negative clips to use")
-    parser.add_argument("--repeats", type=int, default=5, help="Timing repetitions")
+    parser.add_argument("--negative-limit", type=positive_int, default=128, help="Number of negative clips to use")
+    parser.add_argument("--repeats", type=positive_int, default=5, help="Timing repetitions")
     parser.add_argument("--output", type=Path, required=True, help="Output JSON file")
     parser.add_argument("--threshold", type=float, default=0.175, help="Detection threshold")
     parser.add_argument("--buffer-size", type=float, default=1.0, help="Buffer size in seconds")
@@ -342,11 +355,10 @@ def main():
         sys.exit(1)
 
     # Import listen function
-    sys.path.insert(0, "/home/spectre/random/local-wake")
     from lwake.listen import listen
 
     # Load references
-    wav_dir = Path("/home/spectre/random/local-wake/examples/okay-rhasspy")
+    wav_dir = Path(__file__).resolve().parent.parent / "examples" / "okay-rhasspy"
     references = sorted(wav_dir.glob("*.wav"))
     if len(references) != 3:
         print(f"Expected 3 reference WAVs in {wav_dir}, found {len(references)}", file=sys.stderr)
@@ -358,7 +370,6 @@ def main():
     pos_results = run_positive_test(
         listen,
         positive_streams,
-        references,
         args.threshold,
         args.buffer_size,
         args.slide_size,
@@ -402,7 +413,7 @@ def main():
         not args.no_vad,
         repeats=args.repeats,
     )
-    median_wall = sorted(wall_times)[len(wall_times) // 2]
+    median_wall = statistics.median(wall_times)
     real_time_factor = median_wall / neg_results['negative_audio_seconds']
     print(f"  Wall times: {[f'{t:.3f}' for t in wall_times]}")
     print(f"  Median wall: {median_wall:.3f}s")
@@ -413,7 +424,9 @@ def main():
         "positive_detected": pos_results["positive_detected"],
         "positive_total": pos_results["positive_total"],
         "duplicate_positive_events": pos_results["duplicate_positive_events"],
+        "positive_events": pos_results["positive_events"],
         "negative_detections": neg_results["negative_detections"],
+        "negative_events": neg_results["negative_events"],
         "negative_audio_seconds": neg_results["negative_audio_seconds"],
         "false_alarms_per_hour": neg_results["false_alarms_per_hour"],
         "repeat_wall_seconds": wall_times,
