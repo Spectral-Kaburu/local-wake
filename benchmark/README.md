@@ -50,9 +50,9 @@ Optional augmentations simulate real-world conditions:
 | | Cross-speaker | 72.6% | 89.7% | 0.1685 | 0.8745 |
 
 ### Re-evaluation
-You can manually re-evaluate the benchmark to confirm results, change settings or use with a different dataset. To do so:
+You can manually re-evaluate the benchmark to confirm results, change settings or use with a different dataset. To do so, run from the repo root:
 ```
-python benchmark.py
+python -m benchmark.benchmark
 ```
 
 There are some configuration values available:
