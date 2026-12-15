@@ -75,6 +75,8 @@ Optional arguments:
 - `--method` (default: `embedding`) - Feature extraction method: `embedding` or `mfcc`
 - `--buffer-size` (default: 2.0) - Audio buffer size in seconds
 - `--slide-size` (default: 0.25) - Step size in seconds for the sliding window
+- `--confirm-windows` (default: 1) - Consecutive matching windows required before a detection is reported
+- `--no-vad` - Disable the Voice Activity Detection gate (with VAD off, every full buffer is scored)
 - `--debug` - Enable debug logs to observe real-time scores for incoming audio chunks
 
 All logs are printed to stderr, while detection events are printed in JSON format to stdout:
@@ -85,6 +87,8 @@ All logs are printed to stderr, while detection events are printed in JSON forma
 Notes:
 - Buffer size should be similar to or slightly larger than your reference recording length
 - Slide size can be set lower for better precision at the cost of higher CPU usage
+- Only a full buffer of real audio is scored, so partial buffers after startup and after a detection are skipped
+- The consecutive matching count resets when a window does not match or when the VAD gate finds no speech
 
 ### Library Usage
 
