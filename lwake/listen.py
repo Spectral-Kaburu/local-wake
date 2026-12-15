@@ -37,12 +37,27 @@ def load_support_set(support_folder, method="embedding"):
     return support
 
 def listen(support_folder, threshold, method="embedding", buffer_size=2.0, slide_size=0.25, 
-           confirm_windows=1, use_vad=False, callback=None, stream=None):
+           confirm_windows=1, use_vad=True, callback=None, stream=None):
     """Real-time wake word detection"""
     from .features import extract_mfcc_features, extract_embedding_features, dtw_cosine_normalized_distance
+    from .record import MIN_SAMPLES
 
     if confirm_windows < 1:
         raise ValueError("confirm_windows must be at least 1")
+
+    sample_rate = 16000 if stream is None else int(stream.samplerate)
+    buffer_size_samples = int(buffer_size * sample_rate)
+    slide_size_samples = int(slide_size * sample_rate)
+
+    if buffer_size_samples <= 0:
+        raise ValueError(f"buffer_size must produce at least 1 sample at {sample_rate} Hz")
+    if slide_size_samples <= 0:
+        raise ValueError(f"slide_size must produce at least 1 sample at {sample_rate} Hz")
+    if method != "mfcc" and buffer_size_samples < MIN_SAMPLES:
+        raise ValueError(
+            f"buffer_size must produce at least {MIN_SAMPLES} samples for embedding "
+            f"features at {sample_rate} Hz (got {buffer_size_samples})"
+        )
     
     if callback is None:
         def callback(detection, _):
@@ -53,7 +68,7 @@ def listen(support_folder, threshold, method="embedding", buffer_size=2.0, slide
     
     if not support_set:
         _logger.error("No valid wake word files found in support folder")
-        return
+        raise ValueError(f"No valid wake word files found in support folder: {support_folder}")
     
     _logger.info(f"Loaded {len(support_set)} reference files")
 
@@ -73,9 +88,6 @@ def listen(support_folder, threshold, method="embedding", buffer_size=2.0, slide
             raise
 
     with cm as stream:
-        sample_rate = int(stream.samplerate)
-        buffer_size_samples = int(buffer_size * sample_rate)
-        slide_size_samples = int(slide_size * sample_rate)
         audio_buffer = np.zeros(buffer_size_samples, dtype=np.float32)
         buffered_samples = 0
         consecutive_matches = 0
