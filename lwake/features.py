@@ -2,6 +2,7 @@ import librosa
 import onnxruntime as ort
 import functools
 import logging
+import numpy as np
 from importlib.resources import files
 
 _logger = logging.getLogger("local-wake")
@@ -56,9 +57,11 @@ def extract_embedding_features(
         y, _ = librosa.load(path, sr=sample_rate)
     
     model = _load_embedding_model()
+    # Ensure float32
+    y = np.asarray(y, dtype=np.float32)
     emb = model.run(None,  {"samples:0": y[None, :]})[0]
     
-    # Return transposed shape (96, time_frames) for DTW
+    # Output shape: (1, time_frames, 1, 96) -> squeeze to (time_frames, 96) -> transpose to (96, time_frames)
     return emb[0, :, 0, :].T
 
 def dtw_cosine_normalized_distance(features1, features2):
