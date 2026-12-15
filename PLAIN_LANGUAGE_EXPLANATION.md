@@ -16,10 +16,14 @@ When audio comes in, a neural network model (an ONNX model called `speech-embedd
 People don't speak at exactly the same speed every time. You might say "okay" quickly one time and drag it out the next. **DTW (Dynamic Time Warping)** aligns two fingerprints by stretching/compressing time so they match up optimally. It computes a **distance score** — lower means more similar.
 
 ### 4. The Rolling Buffer (The "Window")
-The system doesn't process all audio at once. It keeps a **1-second rolling buffer** and every 0.25 seconds (the "slide"), it:
+The system doesn't process all audio at once. It keeps a **2-second rolling buffer** (`--buffer-size`, default 2.0) and every 0.25 seconds (the "slide", `--slide-size`), it:
 - Extracts the fingerprint from the current buffer
 - Runs DTW against all 3 reference fingerprints
 - If any distance is below the **threshold (0.175)**, it's a detection
+
+Only a **full buffer of real audio** is scored: partial buffers left over from startup and from refilling after a detection are skipped. Once a detection is confirmed, the buffer is cleared and refills from scratch, so those partial refill windows are not scored either.
+
+The consecutive-match count tracks how many slides in a row matched. It resets to zero whenever a window does not match, and also when the VAD gate finds no speech in a full buffer — so a detection needs `--confirm-windows` (default 1) consecutive matching, speech-containing windows.
 
 ### 5. The Problem: False Alarms
 The original system had issues:
