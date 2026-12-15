@@ -1,3 +1,4 @@
+import hashlib
 import os
 import numpy as np
 import soundfile as sf
@@ -39,10 +40,12 @@ def add_background_noise(audio, noise_level=0.25):
         return audio
     
     noise = generate_noise(len(audio))
-    audio_rms = np.sqrt(np.mean(audio**2))
+    audio_rms = np.sqrt(np.mean(audio.astype(np.float64)**2))
     if audio_rms > 0:
         noise_rms = np.sqrt(np.mean(noise**2))
         noise = noise * (audio_rms * noise_level / noise_rms)
+    else:
+        noise = np.zeros_like(noise)
     
     return audio + noise
 
@@ -59,6 +62,12 @@ def add_random_padding(audio, max_pad_samples):
         return audio
     
     return np.pad(audio, (pad_start, pad_end), mode='constant')
+
+def _seed_augmentation(keyword, speaker, filename):
+    """Seed augmentation deterministically for one dataset recording."""
+    recording_key = f"{keyword}/{speaker}/{filename}".encode("utf-8")
+    digest = hashlib.sha256(recording_key).digest()
+    np.random.seed(RANDOM_SEED ^ int.from_bytes(digest[:4], "big"))
 
 def apply_augmentations(audio):
     """Apply all augmentations to audio sample."""
@@ -90,16 +99,15 @@ def pad_audio(audio, target_length):
 def load_and_preprocess_dataset(dataset_path):
     """Load dataset and extract features into nested dictionary."""
     features = {}
-    np.random.seed(RANDOM_SEED)
     
-    for keyword_dir in Path(dataset_path).iterdir():
+    for keyword_dir in sorted(Path(dataset_path).iterdir()):
         if not keyword_dir.is_dir():
             continue
             
         keyword = keyword_dir.name
         features[keyword] = {}
         
-        for speaker_dir in keyword_dir.iterdir():
+        for speaker_dir in sorted(keyword_dir.iterdir()):
             if not speaker_dir.is_dir():
                 continue
                 
@@ -108,10 +116,11 @@ def load_and_preprocess_dataset(dataset_path):
             
             # Load all recordings for this speaker/keyword
             recordings = []
-            for wav_file in speaker_dir.glob("*.wav"):
+            for wav_file in sorted(speaker_dir.glob("*.wav")):
                 audio, _ = sf.read(wav_file)
                 
                 # Apply augmentations
+                _seed_augmentation(keyword, speaker, wav_file.name)
                 audio = apply_augmentations(audio)
                 audio = pad_audio(audio, MIN_SAMPLES)
                 audio = audio.astype(np.float32, copy=False)
@@ -214,7 +223,8 @@ def find_optimal_threshold(distances, labels):
     optimal_idx = np.argmax(youden_scores)
     optimal_threshold = thresholds[optimal_idx]
     roc_auc = auc(fpr, tpr)
-    return -optimal_threshold, roc_auc  # Convert back to positive
+    # ROC accepts equality; advance one float for the listener's strict distance check.
+    return np.nextafter(-optimal_threshold, np.inf), roc_auc
 
 def evaluate_accuracy_from_distances(distances, threshold, same_speaker=True):
     """Evaluate accuracy using given threshold from distance map."""
@@ -329,14 +339,14 @@ def export_augmented_audio(dataset_path, output_dir,
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    for keyword_dir in Path(dataset_path).iterdir():
+    for keyword_dir in sorted(Path(dataset_path).iterdir()):
         if not keyword_dir.is_dir():
             continue
         keyword = keyword_dir.name
         keyword_output = output_dir / keyword
         keyword_output.mkdir(exist_ok=True)
 
-        speakers = list(keyword_dir.iterdir())
+        speakers = sorted(keyword_dir.iterdir())
         for speaker_dir in speakers[:max_speakers_per_keyword]:
             if not speaker_dir.is_dir():
                 continue
@@ -344,23 +354,42 @@ def export_augmented_audio(dataset_path, output_dir,
             speaker_output = keyword_output / speaker
             speaker_output.mkdir(exist_ok=True)
 
-            wav_files = list(speaker_dir.glob("*.wav"))
+            wav_files = sorted(speaker_dir.glob("*.wav"))
             for wav_file in wav_files[:max_audio_per_speaker]:
                 audio, sr = sf.read(wav_file)
+                _seed_augmentation(keyword, speaker, wav_file.name)
                 augmented_audio = apply_augmentations(audio)
                 augmented_audio = pad_audio(augmented_audio, MIN_SAMPLES)
+                augmented_audio = augmented_audio.astype(np.float32, copy=False)
 
                 out_file = speaker_output / f"aug_{wav_file.name}"
                 sf.write(out_file, augmented_audio, sr)
                 print(f"Exported {out_file}")
 
 def main():
+    if not Path(DATASET_PATH).is_dir():
+        raise SystemExit(f"Dataset path not found: {DATASET_PATH}")
+
     print("Loading and preprocessing dataset...")
     if ENABLE_AUGMENTATION:
         print(f"Augmentation enabled: speed={SPEED_LEVEL}, noise={NOISE_LEVEL}, padding={MAX_RANDOM_PAD}")
         export_augmented_audio(DATASET_PATH, EXPORT_AUGMENTATION)
         
     features = load_and_preprocess_dataset(DATASET_PATH)
+    populated_keywords = sum(
+        any(speaker_data['reference'] for speaker_data in speakers.values())
+        for speakers in features.values()
+    )
+    has_held_out_positive = any(
+        speaker_data['positive']
+        for speakers in features.values()
+        for speaker_data in speakers.values()
+    )
+    if populated_keywords < 2 or not has_held_out_positive:
+        raise SystemExit(
+            f"Dataset '{DATASET_PATH}' requires at least two keywords "
+            "with populated reference sets and at least one held-out positive sample."
+        )
     
     print("Collecting all distances...")
     distances = collect_all_distances(features)
@@ -377,24 +406,33 @@ def main():
     print(f"Same-speaker - Optimal threshold: {threshold_same:.4f}, AUC: {auc_same:.4f}")
     
     # Cross-speaker ROC
-    print("\nCross-speaker ROC analysis...")
     distances_cross, labels_cross = distances_to_roc_data(distances, same_speaker=False)
-    threshold_cross, auc_cross = find_optimal_threshold(distances_cross, labels_cross)
-    print(f"Cross-speaker - Optimal threshold: {threshold_cross:.4f}, AUC: {auc_cross:.4f}")
+    if np.any(labels_cross == 1):
+        print("\nCross-speaker ROC analysis...")
+        threshold_cross, auc_cross = find_optimal_threshold(distances_cross, labels_cross)
+        print(f"Cross-speaker - Optimal threshold: {threshold_cross:.4f}, AUC: {auc_cross:.4f}")
+    else:
+        threshold_cross = None
+        cross_results = {}
+        print("\nCross-speaker ROC analysis: N/A "
+              "(cross positives require another speaker in the same keyword).")
     
     # Accuracy Tests
     print("\n" + "="*60)
     print("ACCURACY TESTS")
     print("="*60)
-    print(f"Using {threshold_same:.4f} as same-speaker threshold and {threshold_cross:.4f} as cross-speaker threshold ")
+    print(f"Using {threshold_same:.4f} as same-speaker threshold")
+    if threshold_cross is not None:
+        print(f"Using {threshold_cross:.4f} as cross-speaker threshold")
     
     # Same-speaker accuracy
     same_results = evaluate_accuracy_from_distances(distances, threshold_same, same_speaker=True)
     print_results(same_results, "Same-speaker Accuracy")
     
     # Cross-speaker accuracy
-    cross_results = evaluate_accuracy_from_distances(distances, threshold_cross, same_speaker=False)
-    print_results(cross_results, "Cross-speaker Accuracy")
+    if threshold_cross is not None:
+        cross_results = evaluate_accuracy_from_distances(distances, threshold_cross, same_speaker=False)
+        print_results(cross_results, "Cross-speaker Accuracy")
     
     # Export detailed results to CSV
     export_results_to_csv(same_results, cross_results, RESULT_CSV)
