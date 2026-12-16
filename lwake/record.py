@@ -2,28 +2,26 @@ import sounddevice as sd
 import soundfile as sf
 import numpy as np
 import logging
-from silero_vad import load_silero_vad, get_speech_timestamps
 from contextlib import nullcontext
 
 MIN_SAMPLES = 12400
 _logger = logging.getLogger("local-wake")
 
 def trim_silence_with_vad(audio, sample_rate):
-    _logger.info("Loading Silero VAD model...")
-    model = load_silero_vad()
+    """Trim silence with Silero VAD; falls back to untrimmed when unavailable."""
+    from .vad import load_vad_model, get_speech_timestamps
 
-    speech_timestamps = get_speech_timestamps(
-        audio[:, 0], model,
-        sampling_rate=sample_rate,
-    )
-    
+    _logger.info("Trimming silence using VAD...")
+    model = load_vad_model()
+    speech_timestamps = get_speech_timestamps(audio[:, 0], sample_rate, model)
+
     if not speech_timestamps:
         _logger.warning("No speech detected in audio")
         return audio
-    
+
     start_sample = speech_timestamps[0]['start']
     end_sample = speech_timestamps[-1]['end']
-    
+
     _logger.info(f"Trimmed audio to [{start_sample/sample_rate:.2f}s, {end_sample/sample_rate:.2f}s]")
     return audio[start_sample:end_sample]
 
@@ -49,13 +47,20 @@ def record(output, duration=3, trim_silence=True, stream=None):
 
     with cm as stream:
         sample_rate = int(stream.samplerate)
-        audio, overflowed = stream.read(duration * sample_rate)
+        # sounddevice requires an integer frame count: a fractional --duration
+        # (e.g. 2.5) would otherwise raise TypeError inside the CFFI call.
+        frames = int(round(duration * sample_rate))
+        audio, overflowed = stream.read(frames)
         if overflowed:
             _logger.warning("Audio buffer overflowed")
 
     if trim_silence:
-        _logger.info("Trimming silence using VAD...")
-        audio = trim_silence_with_vad(audio, sample_rate)
+        try:
+            audio = trim_silence_with_vad(audio, sample_rate)
+        except Exception as e:  # degrade to untrimmed; a failed trim is not fatal
+            _logger.warning(f"Silence trim unavailable ({e}); keeping audio untrimmed")
+    else:
+        _logger.info("Skipping silence trim (--no-vad)")
 
     audio = pad_audio(audio, MIN_SAMPLES)
         

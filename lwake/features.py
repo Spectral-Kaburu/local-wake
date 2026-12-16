@@ -2,6 +2,7 @@ import librosa
 import onnxruntime as ort
 import functools
 import logging
+import numpy as np
 from importlib.resources import files
 
 _logger = logging.getLogger("local-wake")
@@ -56,14 +57,18 @@ def extract_embedding_features(
         y, _ = librosa.load(path, sr=sample_rate)
     
     model = _load_embedding_model()
+    # Ensure float32
+    y = np.asarray(y, dtype=np.float32)
     emb = model.run(None,  {"samples:0": y[None, :]})[0]
     
-    # Return transposed shape (96, time_frames) for DTW
+    # Output shape: (1, time_frames, 1, 96) -> squeeze to (time_frames, 96) -> transpose to (96, time_frames)
     return emb[0, :, 0, :].T
 
 def dtw_cosine_normalized_distance(features1, features2):
     """Compute normalized DTW distance with cosine metric"""
-    cost_matrix, _ = librosa.sequence.dtw(X=features1, Y=features2, metric='cosine')
+    result = librosa.sequence.dtw(X=features1, Y=features2, metric='cosine', backtrack=False)
+    # librosa 0.10+ returns cost matrix directly when backtrack=False
+    cost_matrix = result[0] if isinstance(result, tuple) else result
     total_cost = cost_matrix[-1, -1]
     
     # Normalize by sum of sequence lengths (time dimension)

@@ -23,7 +23,8 @@ def listen_cmd(args):
     logging.basicConfig(level=level)
 
     listen(args.reference, args.threshold, args.method, 
-           args.buffer_size, args.slide_size)
+           args.buffer_size, args.slide_size,
+           args.confirm_windows, not args.no_vad)
 
 def main():
     parser = argparse.ArgumentParser(prog="lwake")
@@ -56,6 +57,10 @@ def main():
                               help="Slide size in seconds (default: 0.25)")
     listen_parser.add_argument("--debug", action="store_true", 
                               help="Print debug messages to stderr")
+    listen_parser.add_argument("--confirm-windows", type=int, default=1, 
+                              help="Consecutive windows required for confirmation (default: 1)")
+    listen_parser.add_argument("--no-vad", action="store_true", 
+                              help="Disable VAD gate (default: VAD enabled)")
     listen_parser.set_defaults(func=listen_cmd)
 
     args = parser.parse_args()
