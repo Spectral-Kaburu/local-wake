@@ -90,6 +90,8 @@ Notes:
 - Only a full buffer of real audio is scored, so partial buffers after startup and after a detection are skipped
 - The consecutive matching count resets when a window does not match or when the VAD gate finds no speech
 
+Silence trimming and live speech gating use the upstream Silero VAD package when available. If it cannot be loaded, local-wake falls back to the included NumPy/ONNX implementation, which does not require PyTorch. If automatic model discovery fails, set `LWAKE_VAD_ONNX` to the path of `silero_vad_16k_sequence.onnx`. A failed trim during recording leaves the audio untrimmed and logs a warning; VAD failures during listening are not silently ignored.
+
 ### Library Usage
 
 You can also use local-wake as a Python library:

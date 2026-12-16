@@ -206,9 +206,3 @@ __marimo__/
 benchmark/qualcomm
 benchmark/augmented
 benchmark/result.csv
-
-# my stuff
-.omp/
-jarvis/
-AUDIT.md
-AUDIT-REPORT.md
