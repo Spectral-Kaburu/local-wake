@@ -90,6 +90,55 @@ Notes:
 - Only a full buffer of real audio is scored, so partial buffers after startup and after a detection are skipped
 - The consecutive matching count resets when a window does not match or when the VAD gate finds no speech
 
+Silence trimming and live speech gating use the upstream Silero VAD package when available. If it cannot be loaded, local-wake falls back to the included NumPy/ONNX implementation, which does not require PyTorch. If automatic model discovery fails, set `LWAKE_VAD_ONNX` to the path of `silero_vad_16k_sequence.onnx`. A failed trim during recording leaves the audio untrimmed and logs a warning; VAD failures during listening are not silently ignored.
+
+### Source-tree Utilities
+
+The following helpers are included in the source checkout. Run them with Python from the repository root; they are not installed as `lwake` subcommands.
+
+#### Reference Sample Consistency
+Record several samples and check their pairwise embedding-DTW distances before using them as references:
+
+```bash
+python record_wake_word.py --phrase "okay rhasspy" --output ref/okay-rhasspy --samples 5
+```
+
+The helper trims silence, downmixes stereo recordings to mono, prints the pairwise distance matrix, and flags samples whose mean distance to the other samples is a robust outlier.
+
+To analyze an existing folder without recording new samples:
+
+```bash
+python record_wake_word.py --output ref/okay-rhasspy --dry-run
+```
+
+Optional arguments:
+- `--samples` (default: 5) - Number of samples to record
+- `--duration` (default: 3) - Recording seconds per sample
+- `--threshold` (default: 0.25) - Maximum pairwise distance for the all-samples-consistent verdict
+- `--no-trim` - Skip VAD silence trimming
+- `--verify` - Run a timed live detection check after recording
+
+#### Detection Quality Evaluation
+Measure false triggers and leave-one-out wake word detection without a separate benchmark setup:
+
+```bash
+# Replay each reference against the other references
+python test_detection.py --references examples/okay-rhasspy --mode wakeword
+
+# Count detections over 60 seconds of synthetic silence
+python test_detection.py --references examples/okay-rhasspy --mode silence --duration 60
+
+# Count detections while replaying a music file
+python test_detection.py --references examples/okay-rhasspy --mode music --music-file /path/to/music.wav --duration 60
+
+# Compare several thresholds
+python test_detection.py --references examples/okay-rhasspy --mode sweep --sweep 0.15,0.175,0.2
+```
+
+Available modes are `silence`, `music`, `voice`, `wakeword`, `all`, and `sweep`. The default detection settings are threshold `0.175`, two confirmation windows, a 1-second buffer, and a 0.5-second slide; override them with `--threshold`, `--confirm-windows`, `--buffer-size`, and `--slide-size`. Use `--no-vad` to disable speech gating and `--forever` to repeat wake word rounds.
+
+Progress is written to stderr and the final report to stdout. `--duration` is seconds of audio per silence/music/voice step (default: 10; 0 means endless). The first Ctrl-C ends the current step; a second within 1.5 seconds aborts the run. Use `--color never` for plain output and `--sound` to choose a detection cue.
+
 ### Library Usage
 
 You can also use local-wake as a Python library:
