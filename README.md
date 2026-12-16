@@ -75,6 +75,8 @@ Optional arguments:
 - `--method` (default: `embedding`) - Feature extraction method: `embedding` or `mfcc`
 - `--buffer-size` (default: 2.0) - Audio buffer size in seconds
 - `--slide-size` (default: 0.25) - Step size in seconds for the sliding window
+- `--confirm-windows` (default: 1) - Consecutive matching windows required before a detection is reported
+- `--no-vad` - Disable the Voice Activity Detection gate (with VAD off, every full buffer is scored)
 - `--debug` - Enable debug logs to observe real-time scores for incoming audio chunks
 
 All logs are printed to stderr, while detection events are printed in JSON format to stdout:
@@ -85,6 +87,10 @@ All logs are printed to stderr, while detection events are printed in JSON forma
 Notes:
 - Buffer size should be similar to or slightly larger than your reference recording length
 - Slide size can be set lower for better precision at the cost of higher CPU usage
+- Only a full buffer of real audio is scored, so partial buffers after startup and after a detection are skipped
+- The consecutive matching count resets when a window does not match or when the VAD gate finds no speech
+
+Silence trimming and live speech gating use the upstream Silero VAD package when available. If it cannot be loaded, local-wake falls back to the included NumPy/ONNX implementation, which does not require PyTorch. If automatic model discovery fails, set `LWAKE_VAD_ONNX` to the path of `silero_vad_16k_sequence.onnx`. A failed trim during recording leaves the audio untrimmed and logs a warning; VAD failures during listening are not silently ignored.
 
 ### Library Usage
 
